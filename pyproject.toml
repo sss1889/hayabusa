@@ -1,0 +1,14 @@
+[project]
+name = "hayabusa"
+version = "0.1.0"
+description = "Fast mutation testing for Python projects"
+requires-python = ">=3.11"
+dependencies = []
+license = {text = "MIT"}
+
+[project.scripts]
+hayabusa = "hayabusa.cli:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
