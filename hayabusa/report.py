@@ -1,3 +1,4 @@
+import json
 import os
 from collections import Counter
 from pathlib import Path
@@ -131,6 +132,40 @@ def _escape(text: str, prop: bool = False) -> str:
     return text
 
 
-def exit_code(results: list[MutantResult]) -> int:
+def mutation_score(results: list[MutantResult]) -> float:
+    testable = sum(1 for r in results if r.status != "skipped_no_tests")
+    killed = sum(1 for r in results if r.status == "killed")
+    return killed / testable * 100 if testable else 0.0
+
+
+def exit_code(results: list[MutantResult], fail_under: float | None = None) -> int:
+    """Without a threshold any surviving mutant fails the run; with one, only a score below it."""
+    if fail_under is not None:
+        return 1 if mutation_score(results) < fail_under else 0
     survived = sum(1 for r in results if r.status == "survived")
     return 1 if survived > 0 else 0
+
+
+def write_json_report(results: list[MutantResult], elapsed: float, root: Path, path: Path) -> None:
+    counts = Counter(r.status for r in results)
+    path.write_text(json.dumps({
+        "score": round(mutation_score(results), 2),
+        "total": len(results),
+        "killed": counts.get("killed", 0),
+        "survived": counts.get("survived", 0),
+        "timeout": counts.get("timeout", 0),
+        "error": counts.get("error", 0),
+        "skipped_no_tests": counts.get("skipped_no_tests", 0),
+        "seconds": round(elapsed, 1),
+        "mutants": [
+            {
+                "file": _short(r.mutant.file, root),
+                "line": r.mutant.lineno,
+                "op": r.mutant.op,
+                "original": r.mutant.original,
+                "replacement": r.mutant.replacement,
+                "status": r.status,
+            }
+            for r in results if r.status != "killed"
+        ],
+    }, indent=1, ensure_ascii=False))

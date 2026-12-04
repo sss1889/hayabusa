@@ -13,6 +13,10 @@ class Config:
     workers: int = 0
     timeout_factor: float = 3.0
     min_timeout: float = 5.0
+    test_selection: str = "imports"  # "imports" or "coverage"
+    module_level: bool = True  # also mutate code outside function bodies
+    exclude_tests: list[str] = field(default_factory=list)
+    pytest_args: list[str] = field(default_factory=list)
     project_root: Path = field(default_factory=Path.cwd)
 
 
@@ -29,6 +33,10 @@ def load_config(project_root: Path | None = None) -> Config:
     if section is None:
         raise ValueError("No [tool.hayabusa] section in pyproject.toml")
 
+    test_selection = section.get("test_selection", "imports")
+    if test_selection not in ("imports", "coverage"):
+        raise ValueError('[tool.hayabusa] test_selection must be "imports" or "coverage"')
+
     return Config(
         paths=section["paths"],
         tests=section["tests"],
@@ -37,6 +45,10 @@ def load_config(project_root: Path | None = None) -> Config:
         workers=section.get("workers", 0),
         timeout_factor=section.get("timeout_factor", 3.0),
         min_timeout=section.get("min_timeout", 5.0),
+        test_selection=test_selection,
+        module_level=section.get("module_level", True),
+        exclude_tests=section.get("exclude_tests", []),
+        pytest_args=section.get("pytest_args", []),
         project_root=root,
     )
 

@@ -42,6 +42,9 @@ class Mutant:
     op: str
     original: str
     replacement: str
+    # False for module- and class-level code, decorators and default arguments: those
+    # only take effect when the module is imported again.
+    in_function: bool = True
 
 
 @dataclass(eq=False)
@@ -192,7 +195,13 @@ def generate_mutants(file: Path, source: str, module: str) -> list[Mutant]:
     mutants: list[Mutant] = []
     op_counter: dict[str, int] = {}
 
-    for index, site in enumerate(find_sites(tree, source)):
+    sites = find_sites(tree, source)
+    inside: set[int] = set()
+    for fn in import_time_functions(tree.body):
+        for stmt in fn.body:
+            inside.update(id(node) for node in ast.walk(stmt))
+
+    for index, site in enumerate(sites):
         key = f"{site.lineno}:{site.op}"
         idx = op_counter.get(key, 0)
         op_counter[key] = idx + 1
@@ -201,9 +210,23 @@ def generate_mutants(file: Path, source: str, module: str) -> list[Mutant]:
             file=file, module=module, index=index,
             lineno=site.lineno, col=site.node.col_offset,
             op=site.op, original=site.original, replacement=site.replacement,
+            in_function=id(site.node) in inside,
         ))
 
     return mutants
+
+
+def import_time_functions(stmts):
+    """Functions that are created when the module is imported: at module or class
+    level, however deeply nested in if/try/with blocks, but not inside other functions."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield stmt
+            continue
+        for field in ("body", "orelse", "finalbody"):
+            yield from import_time_functions(getattr(stmt, field, None) or ())
+        for part in (*getattr(stmt, "handlers", ()), *getattr(stmt, "cases", ())):
+            yield from import_time_functions(part.body)
 
 
 def apply_site(site: Site):

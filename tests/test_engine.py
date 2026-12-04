@@ -5,7 +5,7 @@ import pytest
 
 from hayabusa.config import load_config
 from hayabusa.discover import discover_targets
-from hayabusa.mapping import build_import_graph, resolve_tests_for_module
+from hayabusa.mapping import build_import_graph, find_test_files, resolve_tests_for_module
 from hayabusa.mutate import apply_site, find_sites, generate_mutants
 from hayabusa.runner import run_all
 
@@ -82,10 +82,12 @@ def project(tmp_path):
 def run(root):
     config = load_config(root)
     targets = discover_targets(config)
-    graph = build_import_graph(root / config.tests, config.package)
-    tests_by_file = {f: resolve_tests_for_module(m, graph) for f, m in targets}
+    test_files = find_test_files(root / config.tests, root, config.exclude_tests)
+    graph = build_import_graph(root / config.tests, config.package, test_files)
+    imported_by = {f: resolve_tests_for_module(m, graph) for f, m in targets}
+    tests_by_file = {f: test_files for f, _ in targets} if config.test_selection == "coverage" else imported_by
     mutants = [mu for f, m in targets for mu in generate_mutants(f, f.read_text(), m)]
-    results = run_all(mutants, tests_by_file, config)
+    results = run_all(mutants, tests_by_file, imported_by, config)
     assert [r.mutant for r in results] == mutants
     return {(r.mutant.lineno, r.mutant.op): r.status for r in results}
 
@@ -161,3 +163,26 @@ def test_github_report(project, tmp_path, monkeypatch, capsys):
     text = summary.read_text()
     assert "| 50.0% | 2 | 1 | 1 |" in text
     assert "`pkg/calc.py:6`" in text
+
+
+def test_coverage_selection_finds_tests_that_do_not_import_the_target(project):
+    # Only reaches pkg.calc through pkg.api, so the import mapping does not see it.
+    (project / "pkg" / "api.py").write_text("from pkg import calc\n\n\ndef limit(x):\n    return calc.clamp(x)\n")
+    (project / "tests" / "test_calc.py").unlink()
+    (project / "tests" / "test_api.py").write_text(
+        "from pkg.api import limit\n\n\ndef test_limit():\n    assert limit(50) == 10\n    assert limit(5) == 5\n"
+    )
+    (project / "tests" / "test_ignored.py").write_text("def test_never_runs():\n    assert False\n")
+    config = (project / "pyproject.toml").read_text()
+
+    by_imports = run(project)
+    assert by_imports[(6, "cmp_gt_lt")] == "skipped_no_tests"
+
+    (project / "pyproject.toml").write_text(
+        config + 'test_selection = "coverage"\nexclude_tests = ["tests/test_ignored.py"]\npytest_args = ["-o", "addopts="]\n'
+    )
+    by_coverage = run(project)
+    assert by_coverage[(6, "cmp_gt_lt")] == "killed"      # in clamp(), run in place
+    assert by_coverage[(6, "cmp_gt_gteq")] == "survived"
+    assert by_coverage[(2, "const_int_incr")] == "killed"  # module level: test_api.py ran clamp()
+    assert by_coverage[(12, "return_none")] == "survived"  # unused()

@@ -1,12 +1,23 @@
 import ast
 import sys
+from fnmatch import fnmatch
 from pathlib import Path
 
 
-def build_import_graph(test_dir: Path, package: str) -> dict[str, list[Path]]:
+def find_test_files(test_dir: Path, root: Path, exclude: list[str] | tuple[str, ...] = ()) -> list[Path]:
+    """Test files under test_dir, minus those matching an exclude pattern (relative to root)."""
+    files = []
+    for test_file in sorted(test_dir.rglob("test_*.py")):
+        rel = test_file.relative_to(root).as_posix()
+        if not any(fnmatch(rel, pattern) or rel.startswith(pattern.rstrip("/") + "/") for pattern in exclude):
+            files.append(test_file)
+    return files
+
+
+def build_import_graph(test_dir: Path, package: str, test_files: list[Path] | None = None) -> dict[str, list[Path]]:
     graph: dict[str, set[Path]] = {}
 
-    for test_file in test_dir.rglob("test_*.py"):
+    for test_file in test_dir.rglob("test_*.py") if test_files is None else test_files:
         try:
             tree = ast.parse(test_file.read_text(), type_comments=False)
         except (SyntaxError, UnicodeDecodeError):

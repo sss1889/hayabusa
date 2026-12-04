@@ -42,7 +42,7 @@ from pathlib import Path
 
 import pytest
 
-from .mutate import apply_site, find_sites
+from .mutate import apply_site, find_sites, import_time_functions
 
 DEBUG = bool(os.environ.get("HAYABUSA_DEBUG"))
 
@@ -52,8 +52,6 @@ BASELINE_TIMEOUT = 1800.0
 
 SURVIVED, KILLED, HARNESS_ERROR, NEEDS_SLOW = 0, 1, 3, 4
 _STATUS = {SURVIVED: "survived", KILLED: "killed", HARNESS_ERROR: "error"}
-
-_FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def main() -> None:
@@ -74,8 +72,9 @@ class Engine:
         self.workers = job["workers"]
         self.factor = job["timeout_factor"]
         self.min_timeout = job["min_timeout"]
-        self.targets = [Target(t["file"], t["tests"]) for t in job["targets"]]
-        self.pytest_args = ["-q", "--tb=no", "--no-header", "-s", "-p", "no:cacheprovider"]
+        self.test_files: list[str] = job["test_files"]
+        self.targets = [Target(t["file"], t["tests"], t["imported_by"]) for t in job["targets"]]
+        self.pytest_args = ["-q", "--tb=no", "--no-header", "-s", "-p", "no:cacheprovider", *job["pytest_args"]]
         if importlib.util.find_spec("pytest_cov"):
             self.pytest_args.append("--no-cov")
         if importlib.util.find_spec("xdist"):
@@ -156,9 +155,10 @@ class Engine:
 
 
 class Target:
-    def __init__(self, file: str, tests: list[str]) -> None:
+    def __init__(self, file: str, test_set: str, imported_by: list[int]) -> None:
         self.file = file
-        self.tests = tests
+        self.test_set = test_set  # key into job["test_sets"]: the tests its mutants may run
+        self.imported_by = set(imported_by)  # numbers of the test files that import it
         self._sites = None
         self.tree = None
 
@@ -431,9 +431,8 @@ class FastPhase:
         self.handoff = handoff
         self.started = time.monotonic()
         _quiet()
-        test_files = sorted({t for target in self.engine.targets for t in target.tests})
         self.tracer.start()
-        code = pytest.main([*self.engine.pytest_args, *test_files], plugins=[self])
+        code = pytest.main([*self.engine.pytest_args, *self.engine.test_files], plugins=[self])
         os._exit(int(code) or 1)  # only reached if pytest stopped before running tests
 
     # pytest hooks -----------------------------------------------------------
@@ -471,9 +470,14 @@ class FastPhase:
         startup = time.monotonic() - self.started
         engine.mark(f"collected {len(self.items)} tests")
 
-        by_file: dict[str, list[int]] = defaultdict(list)
+        number_of = {os.path.realpath(f): n for n, f in enumerate(engine.test_files)}
+        item_file: list[int] = []  # item -> number of its test file (-1: not one of ours)
+        by_file: dict[int, list[int]] = defaultdict(list)
         for i, item in enumerate(self.items):
-            by_file[os.path.realpath(str(getattr(item, "path", None) or item.fspath))].append(i)
+            n = number_of.get(os.path.realpath(str(getattr(item, "path", None) or item.fspath)), -1)
+            item_file.append(n)
+            by_file[n].append(i)
+        by_file.pop(-1, None)
 
         self.fns: list[OuterFn] = []
         self.code_owner: dict[int, int] = {}
@@ -504,19 +508,18 @@ class FastPhase:
         for index, (target_idx, site_idx) in enumerate(engine.job["mutants"]):
             per_target[target_idx].append((index, site_idx))
 
+        allowed_of: dict[str, set[int]] = {}
         for target_idx, mutants in per_target.items():
             target = engine.targets[target_idx]
-            files = [os.path.realpath(t) for t in target.tests]
-            allowed = {i for f in files for i in by_file.get(f, ()) if ok[i]}
+            allowed = allowed_of.get(target.test_set)
+            if allowed is None:
+                allowed = allowed_of[target.test_set] = {
+                    i for n in engine.job["test_sets"][target.test_set] for i in by_file.get(n, ()) if ok[i]
+                }
             if not allowed:
                 for index, _ in mutants:
                     engine.result(index, "skipped_no_tests")
                 continue
-            plan_targets[str(target_idx)] = {
-                "tests": [t for t, f in zip(target.tests, files) if any(ok[i] for i in by_file.get(f, ()))],
-                "deselect": [self.items[i].nodeid for f in files for i in by_file.get(f, ()) if not ok[i]],
-                "seconds": startup + sum(duration[i] for i in allowed),
-            }
             fn_of_site = site_fns[target_idx]
             selected: dict[tuple, list[int]] = {}
             for index, site_idx in mutants:
@@ -557,6 +560,32 @@ class FastPhase:
             if code == NEEDS_SLOW and not timed_out:
                 slow.append(job_mutant[j])
 
+        # Mutants that need a re-import cannot be matched to tests by what the tests
+        # executed. They run the test files that import the mutated file, plus those
+        # with a test that ran any of its functions.
+        slow_by_target: dict[int, list] = defaultdict(list)
+        for job in slow:
+            slow_by_target[job[1]].append(job)
+        slow = []
+        for target_idx, target_jobs in slow_by_target.items():
+            target = engine.targets[target_idx]
+            allowed = allowed_of[target.test_set]
+            files = set(target.imported_by)
+            for fn in set(site_fns[target_idx].values()):
+                files.update(item_file[i] for i in covering.get(fn.gid, ()))
+            files = sorted(n for n in files if any(i in allowed for i in by_file.get(n, ())))
+            if not files:
+                for index, _, _ in target_jobs:
+                    engine.result(index, "skipped_no_tests")
+                continue
+            passing = [i for n in files for i in by_file[n] if i in allowed]
+            plan_targets[str(target_idx)] = {
+                "tests": [engine.test_files[n] for n in files],
+                "deselect": [self.items[i].nodeid for n in files for i in by_file[n] if i not in allowed],
+                "seconds": startup + sum(duration[i] for i in passing),
+            }
+            slow.extend(target_jobs)
+
         third_party, project = self._loaded_modules()
         self.handoff.write_text(json.dumps({
             "slow": slow,
@@ -574,7 +603,7 @@ class FastPhase:
             return {}
 
         fn_of_site: dict[int, OuterFn] = {}
-        for node in _outer_functions(target.tree.body):
+        for node in import_time_functions(target.tree.body):
             fn = OuterFn(node, os.path.realpath(target.file))
             for stmt in node.body:
                 for child in ast.walk(stmt):
@@ -745,17 +774,6 @@ class FastPhase:
         return third_party, project
 
 
-def _outer_functions(stmts):
-    for stmt in stmts:
-        if isinstance(stmt, _FN):
-            yield stmt
-            continue
-        for field in ("body", "orelse", "finalbody"):
-            yield from _outer_functions(getattr(stmt, field, None) or ())
-        for part in (*getattr(stmt, "handlers", ()), *getattr(stmt, "cases", ())):
-            yield from _outer_functions(part.body)
-
-
 def _find_code(code: types.CodeType, name: str, lines: set[int], path: tuple = ()):
     for i, const in enumerate(code.co_consts):
         if isinstance(const, types.CodeType):
@@ -784,8 +802,8 @@ def _is_project_module(module, root: str) -> bool:
     paths = [getattr(module, "__file__", None)]
     try:
         paths.extend(getattr(module, "__path__", None) or ())
-    except TypeError:
-        pass
+    except Exception:
+        pass  # e.g. a namespace package whose parent is no longer in sys.modules
     for path in paths:
         if not isinstance(path, str):
             continue

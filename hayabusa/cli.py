@@ -6,9 +6,16 @@ from pathlib import Path
 from .cache import KeyMaker, load_cache, save_cache, update_cache
 from .config import load_config
 from .discover import discover_targets, filter_by_git_diff
-from .mapping import build_import_graph, print_mapping, resolve_tests_for_module
+from .mapping import build_import_graph, find_test_files, print_mapping, resolve_tests_for_module
 from .mutate import generate_mutants
-from .report import exit_code, print_file_summary, print_summary, print_survived, report_to_github
+from .report import (
+    exit_code,
+    print_file_summary,
+    print_summary,
+    print_survived,
+    report_to_github,
+    write_json_report,
+)
 from .runner import MutantResult, run_all
 
 
@@ -28,6 +35,15 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--file", type=str, help="Filter target files by path substring")
     run_p.add_argument("--workers", type=int, default=None, help="Override worker count")
     run_p.add_argument("--no-cache", action="store_true", help="Disable result caching")
+    run_p.add_argument(
+        "--fail-under", type=float, default=None, metavar="SCORE",
+        help="Exit 1 only if the mutation score is below SCORE (default: exit 1 if any mutant survives)",
+    )
+    run_p.add_argument("--json-report", type=Path, default=None, help="Write results (score, non-killed mutants) as JSON")
+    run_p.add_argument(
+        "--test-selection", choices=["imports", "coverage"], default=None,
+        help="Override test_selection from the config",
+    )
 
     args = parser.parse_args(argv)
 
@@ -51,6 +67,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _mutants_of(config, file: Path, module: str) -> list:
+    mutants = generate_mutants(file, file.read_text(), module)
+    if not config.module_level:
+        mutants = [m for m in mutants if m.in_function]
+    return mutants
+
+
 def _cmd_list(config, args) -> int:
     targets = discover_targets(config)
     if hasattr(args, "since") and args.since:
@@ -58,8 +81,7 @@ def _cmd_list(config, args) -> int:
 
     total = 0
     for file, module in targets:
-        source = file.read_text()
-        mutants = generate_mutants(file, source, module)
+        mutants = _mutants_of(config, file, module)
         if mutants:
             print(f"{file}  ({len(mutants)} mutants)")
             for m in mutants:
@@ -73,7 +95,9 @@ def _cmd_list(config, args) -> int:
 def _cmd_map(config) -> int:
     targets = discover_targets(config)
     test_dir = config.project_root / config.tests
-    graph = build_import_graph(test_dir, config.package)
+    graph = build_import_graph(
+        test_dir, config.package, find_test_files(test_dir, config.project_root, config.exclude_tests)
+    )
 
     target_files = [f for f, _ in targets]
     print_mapping(graph, target_files, config.package)
@@ -91,6 +115,8 @@ def _cmd_map(config) -> int:
 def _cmd_run(config, args) -> int:
     if args.workers is not None:
         config.workers = args.workers
+    if args.test_selection is not None:
+        config.test_selection = args.test_selection
 
     targets = discover_targets(config)
     if args.since:
@@ -105,9 +131,7 @@ def _cmd_run(config, args) -> int:
     print(f"Discovering mutants in {len(targets)} files...")
     all_mutants = []
     for file, module in targets:
-        source = file.read_text()
-        mutants = generate_mutants(file, source, module)
-        all_mutants.extend(mutants)
+        all_mutants.extend(_mutants_of(config, file, module))
 
     if not all_mutants:
         print("No mutants generated.")
@@ -115,9 +139,16 @@ def _cmd_run(config, args) -> int:
 
     test_dir = config.project_root / config.tests
     print(f"Building import graph from {test_dir}...")
-    graph = build_import_graph(test_dir, config.package)
+    test_files = find_test_files(test_dir, config.project_root, config.exclude_tests)
+    graph = build_import_graph(test_dir, config.package, test_files)
 
-    tests_by_file = {file: resolve_tests_for_module(module, graph) for file, module in targets}
+    # Test files that import a target. With test_selection = "coverage" every test is a
+    # candidate for every target, and the baseline's coverage decides which ones run.
+    imported_by = {file: resolve_tests_for_module(module, graph) for file, module in targets}
+    if config.test_selection == "coverage":
+        tests_by_file = {file: test_files for file, _ in targets}
+    else:
+        tests_by_file = imported_by
     if not any(tests_by_file.values()):
         print("No test files map to any target. All mutants skipped.")
         return 0
@@ -144,7 +175,7 @@ def _cmd_run(config, args) -> int:
     if to_run:
         print(f"Running {len(to_run)} mutants...")
         start = time.monotonic()
-        run_results = run_all([all_mutants[i] for i in to_run], tests_by_file, config)
+        run_results = run_all([all_mutants[i] for i in to_run], tests_by_file, imported_by, config)
         elapsed = time.monotonic() - start
 
         for i, r in zip(to_run, run_results):
@@ -160,8 +191,10 @@ def _cmd_run(config, args) -> int:
     print_file_summary(results, config.project_root)
     print_survived(results, config.project_root)
     report_to_github(results, elapsed, config.project_root)
+    if args.json_report:
+        write_json_report(results, elapsed, config.project_root, args.json_report)
 
-    return exit_code(results)
+    return exit_code(results, args.fail_under)
 
 
 if __name__ == "__main__":

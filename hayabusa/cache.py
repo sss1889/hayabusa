@@ -28,7 +28,7 @@ class KeyMaker:
         return digest
 
     def key(self, mutant: Mutant, test_files: list[Path]) -> str:
-        base_id = (mutant.file, tuple(test_files))
+        base_id = (mutant.file, id(test_files))  # the caller keeps one list per set of tests
         base = self._bases.get(base_id)
         if base is None:
             h = hashlib.sha256(self._digest(mutant.file))

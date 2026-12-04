@@ -44,7 +44,17 @@ exclude = ["**/interfaces/**"]  # Patterns to exclude
 workers = 0                     # 0 = use all CPU cores
 timeout_factor = 3.0            # Timeout = baseline duration of the tests a mutant runs * factor
 min_timeout = 5.0               # ...but never less than this many seconds
+
+# Optional
+test_selection = "imports"      # "imports": a file's mutants run the test files that import it
+                                # "coverage": any test under `tests` that executes the mutated line
+exclude_tests = ["tests/slow"]  # Test files or directories to leave out (relative to the project root)
+pytest_args = ["-o", "addopts="]  # Extra arguments for every pytest session
+module_level = true             # false: only mutate function bodies (skip constants, class
+                                # attributes, decorators, default arguments)
 ```
+
+With `test_selection = "coverage"` the whole test directory is collected and run once as the baseline, whatever is being mutated. That finds tests that reach a file indirectly, at the price of a longer start.
 
 ## Usage
 
@@ -69,6 +79,9 @@ hayabusa --root /path/to/project run --no-cache
 
 # Override worker count
 hayabusa --root /path/to/project run --workers 4
+
+# Fail only below a score instead of on any surviving mutant, and write a JSON report
+hayabusa --root /path/to/project run --fail-under 80 --json-report mutation.json
 ```
 
 ## GitHub Actions
@@ -92,7 +105,7 @@ jobs:
 ```
 
 - Use `--root path/to/project` (or `working-directory:`) when the project is not at the repository root.
-- The step fails (exit code 1) when a mutant survives. Add `continue-on-error: true` to report without blocking.
+- The step fails (exit code 1) when a mutant survives. Use `--fail-under SCORE` to fail only below a mutation score.
 - On Actions, surviving mutants are annotated on their lines in the PR diff (the first 50) and a results table is added to the job summary.
 - To reuse results between runs, cache `.hayabusa/` with `actions/cache`.
 - Workers default to the CPUs available to the job, including container CPU limits.

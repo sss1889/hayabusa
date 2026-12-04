@@ -30,14 +30,31 @@ class MutantResult:
 def run_all(
     mutants: list[Mutant],
     tests_by_file: dict[Path, list[Path]],
+    imported_by: dict[Path, list[Path]],
     config: Config,
 ) -> list[MutantResult]:
+    """tests_by_file: the tests a file's mutants may run. imported_by: the test files
+    that import the file (used for mutants whose tests cannot be told from coverage)."""
     if not hasattr(os, "fork"):
         raise SystemExit("hayabusa needs os.fork(), which this platform does not have (use Linux, macOS or WSL).")
 
     results: dict[int, MutantResult] = {}
     targets: list[dict] = []
     target_index: dict[Path, int] = {}
+    test_files: list[str] = []
+    test_index: dict[Path, int] = {}
+    shared: dict[int, list[int]] = {}  # the same list object is sent once, not per target
+
+    def numbered(paths: list[Path]) -> list[int]:
+        numbers = shared.get(id(paths))
+        if numbers is None:
+            numbers = shared[id(paths)] = []
+            for path in paths:
+                if path not in test_index:
+                    test_index[path] = len(test_files)
+                    test_files.append(str(path))
+                numbers.append(test_index[path])
+        return numbers
     job_mutants: list[tuple[int, int]] = []
     sent: list[int] = []
 
@@ -49,14 +66,22 @@ def run_all(
         t = target_index.get(m.file)
         if t is None:
             t = target_index[m.file] = len(targets)
-            targets.append({"file": str(m.file), "tests": [str(p) for p in tests]})
+            targets.append({
+                "file": str(m.file),
+                "tests": id(tests),
+                "imported_by": numbered(imported_by.get(m.file) or []),
+            })
+            numbered(tests)
         job_mutants.append((t, m.index))
         sent.append(i)
 
     if sent:
         tmp = Path(tempfile.mkdtemp(prefix="hayabusa-"))
         try:
-            _run_engine(mutants, sent, results, targets, job_mutants, config, tmp)
+            test_sets = {str(key): numbers for key, numbers in shared.items()}
+            for target in targets:
+                target["tests"] = str(target["tests"])
+            _run_engine(mutants, sent, results, targets, test_files, test_sets, job_mutants, config, tmp)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -65,7 +90,7 @@ def run_all(
     return [results[i] for i in range(len(mutants))]
 
 
-def _run_engine(mutants, sent, results, targets, job_mutants, config: Config, tmp: Path) -> None:
+def _run_engine(mutants, sent, results, targets, test_files, test_sets, job_mutants, config: Config, tmp: Path) -> None:
     job_file = tmp / "job.json"
     job_file.write_text(json.dumps({
         "root": str(config.project_root),
@@ -73,6 +98,9 @@ def _run_engine(mutants, sent, results, targets, job_mutants, config: Config, tm
         "workers": resolve_workers(config.workers),
         "timeout_factor": config.timeout_factor,
         "min_timeout": config.min_timeout,
+        "pytest_args": config.pytest_args,
+        "test_files": test_files,
+        "test_sets": test_sets,
         "targets": targets,
         "mutants": job_mutants,
     }))
