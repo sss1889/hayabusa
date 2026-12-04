@@ -15,6 +15,7 @@ Hayabusa generates mutations in your source code and runs your test suite agains
 - **Layer filtering** — Target specific directories via glob patterns. Skip infrastructure, presentation, or any layer you don't want to mutate.
 - **Baseline validation** — Tests that fail without any mutation are excluded individually. No false kills from broken tests.
 - **Parallel execution** — Mutants run in parallel across all cores, including many mutants of a single file.
+- **Likeliest killer first** — A mutant's tests run fastest first, led by the test that last killed a mutant of the same function.
 
 ## Mutation Patterns (9 types)
 
@@ -52,6 +53,9 @@ exclude_tests = ["tests/slow"]  # Test files or directories to leave out (relati
 pytest_args = ["-o", "addopts="]  # Extra arguments for every pytest session
 module_level = true             # false: only mutate function bodies (skip constants, class
                                 # attributes, decorators, default arguments)
+reimport = true                 # false: never import a module again to confirm a mutant. Needs
+                                # module_level = false. Faster, but a function that already ran
+                                # while the project was imported is only judged by its later calls
 ```
 
 With `test_selection = "coverage"` the whole test directory is collected and run once as the baseline, whatever is being mutated. That finds tests that reach a file indirectly, at the price of a longer start.

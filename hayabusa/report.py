@@ -41,6 +41,28 @@ def print_summary(results: list[MutantResult], elapsed: float, root: Path | None
     print(f"{'=' * 60}")
 
 
+def print_timing(results: list[MutantResult], phases: dict[str, float]) -> None:
+    """Where the time went: per phase, and per verdict for the mutants that ran."""
+    if phases:
+        print("\n  Time by phase:\n")
+        for name, seconds in phases.items():
+            print(f"  {seconds:8.1f}s  {name}")
+
+    by_status: dict[str, list[float]] = {}
+    for r in results:
+        if r.duration > 0:
+            by_status.setdefault(r.status, []).append(r.duration)
+    if by_status:
+        print("\n  Time per mutant (summed over workers):\n")
+        for status, seconds in sorted(by_status.items()):
+            seconds.sort()
+            print(
+                f"  {status:9} {len(seconds):6} run  total {sum(seconds):8.1f}s  "
+                f"median {seconds[len(seconds) // 2]:.3f}s  p95 {seconds[int(len(seconds) * 0.95)]:.3f}s  "
+                f"max {seconds[-1]:.2f}s"
+            )
+
+
 def print_survived(results: list[MutantResult], root: Path | None = None) -> None:
     survived = [r for r in results if r.status == "survived"]
     if not survived:
@@ -146,7 +168,9 @@ def exit_code(results: list[MutantResult], fail_under: float | None = None) -> i
     return 1 if survived > 0 else 0
 
 
-def write_json_report(results: list[MutantResult], elapsed: float, root: Path, path: Path) -> None:
+def write_json_report(
+    results: list[MutantResult], elapsed: float, root: Path, path: Path, phases: dict[str, float] | None = None
+) -> None:
     counts = Counter(r.status for r in results)
     path.write_text(json.dumps({
         "score": round(mutation_score(results), 2),
@@ -157,6 +181,7 @@ def write_json_report(results: list[MutantResult], elapsed: float, root: Path, p
         "error": counts.get("error", 0),
         "skipped_no_tests": counts.get("skipped_no_tests", 0),
         "seconds": round(elapsed, 1),
+        "phases": phases or {},
         "mutants": [
             {
                 "file": _short(r.mutant.file, root),
@@ -165,6 +190,7 @@ def write_json_report(results: list[MutantResult], elapsed: float, root: Path, p
                 "original": r.mutant.original,
                 "replacement": r.mutant.replacement,
                 "status": r.status,
+                "seconds": r.duration,
             }
             for r in results if r.status != "killed"
         ],

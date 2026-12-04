@@ -13,10 +13,11 @@ from .report import (
     print_file_summary,
     print_summary,
     print_survived,
+    print_timing,
     report_to_github,
     write_json_report,
 )
-from .runner import MutantResult, run_all
+from .runner import MutantResult, phases, run_all
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -188,11 +189,12 @@ def _cmd_run(config, args) -> int:
         print("All results from cache.")
 
     print_summary(results, elapsed, config.project_root)
+    print_timing(results, phases)
     print_file_summary(results, config.project_root)
     print_survived(results, config.project_root)
     report_to_github(results, elapsed, config.project_root)
     if args.json_report:
-        write_json_report(results, elapsed, config.project_root, args.json_report)
+        write_json_report(results, elapsed, config.project_root, args.json_report, phases)
 
     return exit_code(results, args.fail_under)
 

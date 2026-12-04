@@ -15,6 +15,7 @@ class Config:
     min_timeout: float = 5.0
     test_selection: str = "imports"  # "imports" or "coverage"
     module_level: bool = True  # also mutate code outside function bodies
+    reimport: bool = True  # confirm mutants by importing the mutated module again where needed
     exclude_tests: list[str] = field(default_factory=list)
     pytest_args: list[str] = field(default_factory=list)
     project_root: Path = field(default_factory=Path.cwd)
@@ -37,6 +38,10 @@ def load_config(project_root: Path | None = None) -> Config:
     if test_selection not in ("imports", "coverage"):
         raise ValueError('[tool.hayabusa] test_selection must be "imports" or "coverage"')
 
+    reimport = section.get("reimport", True)
+    if not reimport and section.get("module_level", True):
+        raise ValueError("[tool.hayabusa] reimport = false needs module_level = false")
+
     return Config(
         paths=section["paths"],
         tests=section["tests"],
@@ -47,6 +52,7 @@ def load_config(project_root: Path | None = None) -> Config:
         min_timeout=section.get("min_timeout", 5.0),
         test_selection=test_selection,
         module_level=section.get("module_level", True),
+        reimport=reimport,
         exclude_tests=section.get("exclude_tests", []),
         pytest_args=section.get("pytest_args", []),
         project_root=root,

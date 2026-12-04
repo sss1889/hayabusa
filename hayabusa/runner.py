@@ -20,6 +20,10 @@ _BOOT = (
 )
 
 
+# Seconds per phase of the last run, in order. Filled in by run_all().
+phases: dict[str, float] = {}
+
+
 @dataclass
 class MutantResult:
     mutant: Mutant
@@ -38,6 +42,7 @@ def run_all(
     if not hasattr(os, "fork"):
         raise SystemExit("hayabusa needs os.fork(), which this platform does not have (use Linux, macOS or WSL).")
 
+    phases.clear()
     results: dict[int, MutantResult] = {}
     targets: list[dict] = []
     target_index: dict[Path, int] = {}
@@ -99,6 +104,8 @@ def _run_engine(mutants, sent, results, targets, test_files, test_sets, job_muta
         "timeout_factor": config.timeout_factor,
         "min_timeout": config.min_timeout,
         "pytest_args": config.pytest_args,
+        "test_selection": config.test_selection,
+        "reimport": config.reimport,
         "test_files": test_files,
         "test_sets": test_sets,
         "targets": targets,
@@ -150,6 +157,8 @@ def _run_engine(mutants, sent, results, targets, test_files, test_sets, job_muta
             elif kind == "baseline":
                 suffix = f", {event['failed']} failed (excluded from run)" if event["failed"] else ""
                 print(f"  Baseline: {event['passed']} tests passed{suffix}", file=sys.stderr)
+            elif kind == "phase":
+                phases[event["name"]] = event["seconds"]
             elif kind == "log":
                 print(f"\n  {event['msg']}", file=sys.stderr)
             elif kind == "fatal":
@@ -163,4 +172,5 @@ def _run_engine(mutants, sent, results, targets, test_files, test_sets, job_muta
         print(file=sys.stderr)
     if not finished and code != 0:
         print(f"  error: mutation engine exited with code {code}", file=sys.stderr)
+
 

@@ -27,6 +27,7 @@ import gc
 import importlib
 import importlib.util
 import json
+import mmap
 import os
 import select
 import shutil
@@ -72,6 +73,8 @@ class Engine:
         self.workers = job["workers"]
         self.factor = job["timeout_factor"]
         self.min_timeout = job["min_timeout"]
+        self.by_coverage = job["test_selection"] == "coverage"
+        self.reimport = job["reimport"]
         self.test_files: list[str] = job["test_files"]
         self.targets = [Target(t["file"], t["tests"], t["imported_by"]) for t in job["targets"]]
         self.pytest_args = ["-q", "--tb=no", "--no-header", "-s", "-p", "no:cacheprovider", *job["pytest_args"]]
@@ -102,15 +105,18 @@ class Engine:
             )
             return
         plan = json.loads(handoff.read_text())
-        self.groups = plan["targets"]
+        self.groups = plan["groups"]
         left = [tuple(job) for job in plan["slow"]]
         self.mark(f"fast path done, {len(left)} mutants left for the slow path")
 
+        slow_started = time.monotonic()
         if left:
             left = self._phase_with_leftovers("warm", left, lambda out: self._slow_warm(plan, left, out))
         if left:
             _quiet()
             run_clean(self, left)
+        if plan["slow"]:
+            self.emit(ev="phase", name="mutants needing a re-import", seconds=round(time.monotonic() - slow_started, 1))
         self.mark("done")
         self.emit(ev="done")
 
@@ -450,6 +456,7 @@ class FastPhase:
 
     def run_items(self, items, each=None) -> bool:
         """Run items in order; stops at the first failure unless `each` is given."""
+        self.failed_at = -1
         for n, item in enumerate(items):
             self.failed = False
             start = time.perf_counter()
@@ -458,6 +465,7 @@ class FastPhase:
             if each is not None:
                 each(n, not self.failed, time.perf_counter() - start)
             elif self.failed:
+                self.failed_at = n
                 return True
         return False
 
@@ -496,10 +504,16 @@ class FastPhase:
 
         n_failed = len(self.items) - sum(ok)
         engine.emit(ev="baseline", passed=sum(ok), failed=n_failed)
-        slowest = max(duration, default=0.0)
+        engine.emit(ev="phase", name="collect", seconds=round(startup, 1))
+        engine.emit(ev="phase", name="baseline", seconds=round(time.monotonic() - self.started - startup, 1))
+        fast_started = time.monotonic()
+        # A file's slowest test stands in for what its fixtures cost to set up: in the
+        # baseline that cost landed on whichever test came first.
+        file_slowest: dict[int, float] = defaultdict(float)
+        for i, seconds in enumerate(duration):
+            file_slowest[item_file[i]] = max(file_slowest[item_file[i]], seconds)
 
-        plan_targets: dict[str, dict] = {}
-        slow: list[tuple[int, int, int]] = []
+        slow: list[tuple[int, int, int, str]] = []
         jobs: list[tuple] = []
         job_mutant: list[tuple[int, int, int]] = []
         uncovered = 0
@@ -521,52 +535,106 @@ class FastPhase:
                     engine.result(index, "skipped_no_tests")
                 continue
             fn_of_site = site_fns[target_idx]
-            selected: dict[tuple, list[int]] = {}
+            selected: dict[tuple, tuple[list[int], float]] = {}
             for index, site_idx in mutants:
                 fn = fn_of_site.get(site_idx)
-                if fn is None or not fn.live or fn.ran_at_import:
-                    slow.append((index, target_idx, site_idx))
+                if fn is None or not fn.live:
+                    if engine.reimport:
+                        slow.append((index, target_idx, site_idx, f"t{target_idx}"))
+                    else:
+                        engine.result(index, "error")  # cannot be patched in place, and may not be re-imported
                     continue
                 node = target.sites[site_idx].node
                 span = (fn.gid, node.lineno, getattr(node, "end_lineno", None) or node.lineno)
-                tests = selected.get(span)
+                tests, timeout = selected.get(span, (None, 0.0))
                 if tests is None:
                     # Lines of the mutated node that have bytecode. If there are none (the
                     # compiler folded them away), fall back to whoever entered the function.
+                    # (A function that ran at import time may matter through what it left
+                    # behind, whichever of its lines a test reaches.)
                     lines = [line for line in range(span[1], span[2] + 1) if line in fn.lines]
-                    if lines and self.tracer.sees_lines:
+                    if lines and self.tracer.sees_lines and not fn.ran_at_import:
                         reached = set().union(*(line_covering.get((fn.gid, line), ()) for line in lines))
                     else:
                         reached = covering.get(fn.gid, ())
-                    tests = selected[span] = sorted(allowed.intersection(reached))
+                    # Fastest first: most mutants die on the first test that reaches them.
+                    tests = sorted(allowed.intersection(reached), key=lambda i: (duration[i], i))
+                    budget = sum(duration[i] for i in tests)
+                    setup = max((file_slowest[n] for n in {item_file[i] for i in tests}), default=0.0)
+                    timeout = max(engine.min_timeout, engine.factor * (budget + setup))
+                    selected[span] = (tests, timeout)
                 if not tests:
-                    uncovered += 1
-                    engine.result(index, "survived")
+                    if fn.ran_at_import and engine.reimport and not engine.by_coverage:
+                        slow.append((index, target_idx, site_idx, f"t{target_idx}"))
+                    else:
+                        uncovered += 1
+                        engine.result(index, "survived")
                     continue
-                budget = sum(duration[i] for i in tests) + slowest
-                timeout = max(engine.min_timeout, engine.factor * budget)
                 jobs.append((self._mutant_job(target, site_idx, fn, tests), timeout))
-                job_mutant.append((index, target_idx, site_idx))
+                job_mutant.append((index, target_idx, site_idx, fn))
 
         engine.mark(f"{len(jobs)} mutants to run in place, {uncovered} not covered by any test")
+
+        # Shared with every fork: which test last killed a mutant of each function, and
+        # how many mutants each test has killed. Forks consult it to run the likeliest
+        # killer first. Unsynchronised on purpose: a lost update only costs a little speed.
+        self._history = mmap.mmap(-1, 4 * (len(self.fns) + len(self.items) + 1))
+        self.last_killer = memoryview(self._history).cast("i")[: len(self.fns)]
+        self.kills = memoryview(self._history).cast("i")[len(self.fns):]
+        for gid in range(len(self.fns)):
+            self.last_killer[gid] = -1
+
+        # A function that already ran while the project was being imported may have left
+        # its results behind (a table built at import, parametrize arguments). Swapping
+        # its code still shows what its later calls do, so a kill stands. A survivor has
+        # to be confirmed with the module imported again.
+        def unsettled(j: int, code: int, timed_out: bool) -> bool:
+            if timed_out or not engine.reimport:
+                return False
+            return code == NEEDS_SLOW or (code == SURVIVED and job_mutant[j][3].ran_at_import)
 
         def report(j: int, code: int, seconds: float, timed_out: bool) -> None:
             if timed_out:
                 engine.result(job_mutant[j][0], "timeout", seconds)
-            elif code != NEEDS_SLOW:
-                engine.result(job_mutant[j][0], _STATUS.get(code, "killed"), seconds)
+            elif not unsettled(j, code, timed_out):
+                status = "error" if code == NEEDS_SLOW else _STATUS.get(code, "killed")
+                engine.result(job_mutant[j][0], status, seconds)
 
+        fn_groups: dict[int, OuterFn] = {}
         for j, (code, _, timed_out) in enumerate(fan_out(engine, jobs, report)):
-            if code == NEEDS_SLOW and not timed_out:
-                slow.append(job_mutant[j])
+            if unsettled(j, code, timed_out):
+                index, target_idx, site_idx, fn = job_mutant[j]
+                if engine.by_coverage:
+                    # Every test is a candidate: narrow it down to the ones that entered the function.
+                    fn_groups[fn.gid] = fn
+                    slow.append((index, target_idx, site_idx, f"f{fn.gid}"))
+                else:
+                    slow.append((index, target_idx, site_idx, f"t{target_idx}"))
 
-        # Mutants that need a re-import cannot be matched to tests by what the tests
-        # executed. They run the test files that import the mutated file, plus those
-        # with a test that ran any of its functions.
+        # Tests for the mutants that need a re-import.
+        groups: dict[str, dict] = {}
+
+        def test_arg(i: int) -> str:
+            return engine.test_files[item_file[i]] + "::" + self.items[i].nodeid.split("::", 1)[1]
+
+        # Inside a function: the tests that entered it.
+        for gid, fn in fn_groups.items():
+            target_idx = next(job[1] for job in slow if job[3] == f"f{gid}")
+            allowed = allowed_of[engine.targets[target_idx].test_set]
+            tests = sorted(allowed.intersection(covering.get(gid, ())), key=lambda i: (duration[i], i))
+            groups[f"f{gid}"] = {
+                "tests": [test_arg(i) for i in tests],
+                "deselect": [],
+                "seconds": startup + sum(duration[i] for i in tests),
+            }
+
+        # Outside any function, what the tests executed says nothing. Those run the test
+        # files that import the mutated file, plus those with a test that ran any of its functions.
         slow_by_target: dict[int, list] = defaultdict(list)
         for job in slow:
-            slow_by_target[job[1]].append(job)
-        slow = []
+            if job[3].startswith("t"):
+                slow_by_target[job[1]].append(job)
+        slow = [job for job in slow if job[3] in groups and groups[job[3]]["tests"]]
         for target_idx, target_jobs in slow_by_target.items():
             target = engine.targets[target_idx]
             allowed = allowed_of[target.test_set]
@@ -575,21 +643,22 @@ class FastPhase:
                 files.update(item_file[i] for i in covering.get(fn.gid, ()))
             files = sorted(n for n in files if any(i in allowed for i in by_file.get(n, ())))
             if not files:
-                for index, _, _ in target_jobs:
+                for index, *_ in target_jobs:
                     engine.result(index, "skipped_no_tests")
                 continue
             passing = [i for n in files for i in by_file[n] if i in allowed]
-            plan_targets[str(target_idx)] = {
+            groups[f"t{target_idx}"] = {
                 "tests": [engine.test_files[n] for n in files],
                 "deselect": [self.items[i].nodeid for n in files for i in by_file[n] if i not in allowed],
                 "seconds": startup + sum(duration[i] for i in passing),
             }
             slow.extend(target_jobs)
 
+        engine.emit(ev="phase", name="mutants run in place", seconds=round(time.monotonic() - fast_started, 1))
         third_party, project = self._loaded_modules()
         self.handoff.write_text(json.dumps({
             "slow": slow,
-            "targets": plan_targets,
+            "groups": groups,
             "preload": third_party,
             "project": project,
         }))
@@ -670,6 +739,7 @@ class FastPhase:
             min(buckets, key=len).extend(indexes)
         buckets = [b for b in buckets if b]
 
+        lazy_imports: dict[str, None] = {}  # insertion-ordered set
         attempt = 0
         while buckets:
             attempt += 1
@@ -684,9 +754,14 @@ class FastPhase:
                 if out.exists():
                     for line in out.read_text().splitlines():
                         try:
-                            i, passed, seconds, cov = json.loads(line)
+                            record = json.loads(line)
                         except ValueError:
                             break
+                        if isinstance(record, dict):
+                            for name in record["imported"]:
+                                lazy_imports.setdefault(name)
+                            continue
+                        i, passed, seconds, cov = record
                         ok[i], duration[i] = passed, seconds
                         for gid, lines in cov:
                             covering[gid].add(i)
@@ -699,6 +774,10 @@ class FastPhase:
                 if seen and indexes[seen + 1:]:
                     retry.append(indexes[seen + 1:])
             buckets = retry
+
+        # Whatever the tests imported on first use (plugins and libraries that load
+        # lazily) would be imported again in every mutant's fork. Load it here, once.
+        _import_all(list(lazy_imports))
         return ok, duration, covering, line_covering
 
     def _baseline_job(self, indexes: list[int], out: Path):
@@ -706,6 +785,8 @@ class FastPhase:
             self._private_tmp(scratch)
             self.tracer.watch(self.codes)
             owner = self.code_owner
+            loaded = set(sys.modules)
+            root = self.engine.root
             with open(out, "w") as f:
                 def each(k: int, passed: bool, seconds: float) -> None:
                     started, lines, resumed = self.tracer.take()
@@ -721,6 +802,11 @@ class FastPhase:
                     f.write(json.dumps([indexes[k], passed, seconds, record]) + "\n")
                     f.flush()
                 self.run_items([self.items[i] for i in indexes], each)
+                imported = [
+                    name for name, module in list(sys.modules.items())
+                    if name not in loaded and module is not None and not _is_project_module(module, root)
+                ]
+                f.write(json.dumps({"imported": imported}) + "\n")
             return 0
 
         return job
@@ -740,8 +826,17 @@ class FastPhase:
                     f.__code__ = code
             except ValueError:
                 return NEEDS_SLOW
+            # Tests arrive fastest first. Move up the one that last killed a mutant of
+            # this function, then the ones that have killed the most mutants anywhere.
+            last, kills = self.last_killer[fn.gid], self.kills
+            order = sorted(range(len(tests)), key=lambda n: (tests[n] != last, -kills[tests[n]], n))
             try:
-                return KILLED if self.run_items([self.items[i] for i in tests]) else SURVIVED
+                if not self.run_items([self.items[tests[n]] for n in order]):
+                    return SURVIVED
+                killer = tests[order[self.failed_at]]
+                self.last_killer[fn.gid] = killer
+                kills[killer] += 1
+                return KILLED
             except BaseException:
                 return KILLED  # pytest.exit(), KeyboardInterrupt: the session would have failed
 
@@ -818,15 +913,16 @@ def _is_project_module(module, root: str) -> bool:
 # --------------------------------------------------------------------------
 
 def _slow_groups(engine: Engine, jobs: list, per_file: bool) -> list[list]:
+    """Jobs (mutant, target file, site, test group) that can share one unmutated check."""
     groups: dict[object, list] = defaultdict(list)
     for job in jobs:
-        target_idx = job[1]
-        groups[target_idx if per_file else tuple(engine.groups[str(target_idx)]["tests"])].append(job)
+        _, target_idx, _, key = job
+        groups[(target_idx, key) if per_file else tuple(engine.groups[key]["tests"])].append(job)
     return list(groups.values())
 
 
 def _check_timeout(engine: Engine, group: list) -> float:
-    return max(60.0, 10 * engine.groups[str(group[0][1])]["seconds"])
+    return max(60.0, 10 * engine.groups[group[0][3]]["seconds"])
 
 
 def _mutant_timeout(engine: Engine, check_seconds: float) -> float:
@@ -855,7 +951,8 @@ class SlowSession:
         self.jobs = jobs
         self.out = out
         self.dependents = dependents
-        self.all_tests = sorted({t for job in jobs for t in engine.groups[str(job[1])]["tests"]})
+        # Started on every test file involved; each fork narrows that down to its own tests.
+        self.all_tests = sorted({t.split("::")[0] for job in jobs for t in engine.groups[job[3]]["tests"]})
         self.expected: set[str] | None = None
 
     def run(self) -> None:
@@ -876,7 +973,9 @@ class SlowSession:
 
         groups = _slow_groups(engine, self.jobs, per_file=reimport)
         engine.mark(f"  session ready, {len(groups)} unmutated checks")
-        checks = self._fork(early_config, args, [(g[0][1], None) for g in groups], [_check_timeout(engine, g) for g in groups])
+        checks = self._fork(
+            early_config, args, [(g[0][1], None, g[0][3]) for g in groups], [_check_timeout(engine, g) for g in groups]
+        )
         if checks is None:
             return
 
@@ -897,7 +996,7 @@ class SlowSession:
                 engine.result(todo[j][0], _STATUS[code], seconds)
 
         engine.mark(f"  checks done, {len(todo)} mutants")
-        outcomes = self._fork(early_config, args, [(t, s) for _, t, s in todo], timeouts, report)
+        outcomes = self._fork(early_config, args, [job[1:] for job in todo], timeouts, report)
         if outcomes is None:
             return
         for job, (code, _, timed_out) in zip(todo, outcomes):
@@ -912,9 +1011,9 @@ class SlowSession:
         if not isinstance(job, int):
             return job
         try:
-            target_idx, site_idx = work[job]
+            target_idx, site_idx, key = work[job]
             target = self.engine.targets[target_idx]
-            group = self.engine.groups[str(target_idx)]
+            group = self.engine.groups[key]
             if self.dependents is not None:
                 self.dependents.drop(target.file)
             if site_idx is not None:
@@ -946,9 +1045,9 @@ def run_clean(engine: Engine, jobs: list) -> None:
     has imported nothing but pytest. Slowest, and as close to a fresh interpreter
     as a fork gets."""
 
-    def make(target_idx: int, site_idx: int | None):
+    def make(target_idx: int, site_idx: int | None, key: str):
         target = engine.targets[target_idx]
-        group = engine.groups[str(target_idx)]
+        group = engine.groups[key]
 
         def job(scratch: str) -> int:
             if site_idx is not None:
@@ -965,7 +1064,7 @@ def run_clean(engine: Engine, jobs: list) -> None:
         return job
 
     groups = _slow_groups(engine, jobs, per_file=False)
-    checks = fan_out(engine, [(make(g[0][1], None), _check_timeout(engine, g)) for g in groups])
+    checks = fan_out(engine, [(make(g[0][1], None, g[0][3]), _check_timeout(engine, g)) for g in groups])
 
     todo, timeouts = [], []
     for group, (code, seconds, timed_out) in zip(groups, checks):
@@ -981,7 +1080,7 @@ def run_clean(engine: Engine, jobs: list) -> None:
     def report(j: int, code: int, seconds: float, timed_out: bool) -> None:
         engine.result(todo[j][0], "timeout" if timed_out else _STATUS.get(code, "killed"), seconds)
 
-    fan_out(engine, [(make(t, s), timeout) for (_, t, s), timeout in zip(todo, timeouts)], report)
+    fan_out(engine, [(make(*job[1:]), timeout) for job, timeout in zip(todo, timeouts)], report)
 
 
 class _Dependents:
