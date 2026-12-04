@@ -1,5 +1,4 @@
 import ast
-import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,16 +27,6 @@ BOOL_SWAPS: dict[type, tuple[type, str, str]] = {
     ast.Or: (ast.And, "or", "and"),
 }
 
-OP_STR_MAP: dict[type, str] = {
-    ast.Eq: "==", ast.NotEq: "!=",
-    ast.Lt: "<", ast.LtE: "<=",
-    ast.Gt: ">", ast.GtE: ">=",
-    ast.Is: "is", ast.IsNot: "is not",
-    ast.In: "in", ast.NotIn: "not in",
-}
-
-STR_OP_MAP: dict[str, type] = {v: k for k, v in OP_STR_MAP.items()}
-
 SKIP_METHODS = frozenset({"__repr__", "__str__", "__hash__"})
 LOGGER_NAMES = frozenset({"logger", "log", "logging"})
 
@@ -47,25 +36,27 @@ class Mutant:
     id: str
     file: Path
     module: str
+    index: int  # position in find_sites() order; the engine re-derives the site from it
     lineno: int
+    col: int
     op: str
     original: str
     replacement: str
-    mutated_code: str
 
 
-@dataclass
-class _Site:
+@dataclass(eq=False)
+class Site:
     node: ast.AST
     lineno: int
     op: str
     original: str
     replacement: str
+    arg: object = None
 
 
 class _Finder(ast.NodeVisitor):
     def __init__(self, source_lines: list[str]) -> None:
-        self.sites: list[_Site] = []
+        self.sites: list[Site] = []
         self._in_type_checking = False
         self._in_skip_method = False
         self._pragma_lines: set[int] = {
@@ -76,8 +67,8 @@ class _Finder(ast.NodeVisitor):
     def _skip(self, lineno: int) -> bool:
         return self._in_type_checking or self._in_skip_method or lineno in self._pragma_lines
 
-    def _add(self, node: ast.AST, op: str, original: str, replacement: str) -> None:
-        self.sites.append(_Site(node=node, lineno=node.lineno, op=op, original=original, replacement=replacement))
+    def _add(self, node: ast.AST, op: str, original: str, replacement: str, arg: object = None) -> None:
+        self.sites.append(Site(node=node, lineno=node.lineno, op=op, original=original, replacement=replacement, arg=arg))
 
     def visit_If(self, node: ast.If) -> None:
         if isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
@@ -98,17 +89,17 @@ class _Finder(ast.NodeVisitor):
 
     def visit_Compare(self, node: ast.Compare) -> None:
         if not self._skip(node.lineno):
-            for op in node.ops:
-                for _, orig, repl in CMP_SWAPS.get(type(op), []):
+            for i, op in enumerate(node.ops):
+                for cls, orig, repl in CMP_SWAPS.get(type(op), []):
                     name = f"cmp_{orig}_{repl}".replace("=", "eq").replace("<", "lt").replace(">", "gt").replace("!", "not")
-                    self._add(node, name, orig, repl)
+                    self._add(node, name, orig, repl, (i, cls))
         self.generic_visit(node)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         if not self._skip(node.lineno):
             swap = BOOL_SWAPS.get(type(node.op))
             if swap:
-                self._add(node, f"bool_{swap[1]}_{swap[2]}", swap[1], swap[2])
+                self._add(node, f"bool_{swap[1]}_{swap[2]}", swap[1], swap[2], swap[0])
         self.generic_visit(node)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
@@ -121,16 +112,16 @@ class _Finder(ast.NodeVisitor):
             swap = ARITH_SWAPS.get(type(node.op))
             if swap:
                 name = f"arith_{swap[1]}_{swap[2]}".replace("+", "add").replace("-", "sub").replace("*", "mul").replace("/", "div")
-                self._add(node, name, swap[1], swap[2])
+                self._add(node, name, swap[1], swap[2], swap[0])
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if self._skip(node.lineno):
             return
         if isinstance(node.value, bool):
-            self._add(node, f"const_{node.value}_{not node.value}", str(node.value), str(not node.value))
+            self._add(node, f"const_{node.value}_{not node.value}", str(node.value), str(not node.value), not node.value)
         elif isinstance(node.value, int) and not isinstance(node.value, bool) and node.value != 0:
-            self._add(node, "const_int_incr", str(node.value), str(node.value + 1))
+            self._add(node, "const_int_incr", str(node.value), str(node.value + 1), node.value + 1)
 
     def visit_Return(self, node: ast.Return) -> None:
         if not self._skip(node.lineno) and node.value is not None:
@@ -172,139 +163,91 @@ class _Finder(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+_SLOTTED = (ast.UnaryOp, ast.Break, ast.Continue)
+
+
+def find_sites(tree: ast.AST, source: str) -> list[Site]:
+    """Mutation sites of `tree`, in a deterministic order."""
+    # Nodes that are mutated by being replaced need to know where they hang.
+    for parent in ast.walk(tree):
+        for field, value in ast.iter_fields(parent):
+            if isinstance(value, list):
+                for i, item in enumerate(value):
+                    if isinstance(item, _SLOTTED):
+                        item._hb_slot = (parent, field, i)
+            elif isinstance(value, _SLOTTED):
+                value._hb_slot = (parent, field, None)
+
+    finder = _Finder(source.splitlines())
+    finder.visit(tree)
+    return finder.sites
+
+
 def generate_mutants(file: Path, source: str, module: str) -> list[Mutant]:
     try:
         tree = ast.parse(source, filename=str(file))
     except SyntaxError:
         return []
 
-    finder = _Finder(source.splitlines())
-    finder.visit(tree)
-
     mutants: list[Mutant] = []
     op_counter: dict[str, int] = {}
 
-    for site in finder.sites:
+    for index, site in enumerate(find_sites(tree, source)):
         key = f"{site.lineno}:{site.op}"
         idx = op_counter.get(key, 0)
         op_counter[key] = idx + 1
-
-        mutant_tree = _apply(tree, site)
-        if mutant_tree is None:
-            continue
-
-        try:
-            mutated_code = ast.unparse(mutant_tree)
-        except Exception:
-            continue
-
         mutants.append(Mutant(
             id=f"{file}:{site.lineno}:{site.op}:{idx}",
-            file=file, module=module, lineno=site.lineno,
+            file=file, module=module, index=index,
+            lineno=site.lineno, col=site.node.col_offset,
             op=site.op, original=site.original, replacement=site.replacement,
-            mutated_code=mutated_code,
         ))
 
     return mutants
 
 
-def _find_node(tree: ast.AST, target_type: type, lineno: int, col: int):
-    for n in ast.walk(tree):
-        if isinstance(n, target_type) and n.lineno == lineno and n.col_offset == col:
-            return n
-    return None
-
-
-def _find_in_body(tree: ast.AST, target_type: type, lineno: int, col: int):
-    for parent in ast.walk(tree):
-        for _, value in ast.iter_fields(parent):
-            if isinstance(value, list):
-                for j, item in enumerate(value):
-                    if isinstance(item, target_type) and item.lineno == lineno and item.col_offset == col:
-                        return parent, value, j
-    return None, None, None
-
-
-def _done(tree: ast.AST) -> ast.AST:
-    ast.fix_missing_locations(tree)
-    return tree
-
-
-def _apply(original_tree: ast.AST, site: _Site) -> ast.AST | None:
-    tree = copy.deepcopy(original_tree)
+def apply_site(site: Site):
+    """Mutate the tree in place. Returns a function that undoes the mutation."""
     node = site.node
-    lineno, col = node.lineno, node.col_offset
 
     if isinstance(node, ast.Compare):
-        n = _find_node(tree, ast.Compare, lineno, col)
-        if not n:
-            return None
-        for i, op in enumerate(n.ops):
-            if OP_STR_MAP.get(type(op)) == site.original:
-                new_cls = STR_OP_MAP.get(site.replacement)
-                if new_cls:
-                    n.ops[i] = new_cls()
-                    return _done(tree)
-        return None
+        i, cls = site.arg
+        old = node.ops[i]
+        node.ops[i] = cls()
+        return lambda: node.ops.__setitem__(i, old)
 
-    if isinstance(node, ast.BoolOp):
-        n = _find_node(tree, ast.BoolOp, lineno, col)
-        if n:
-            n.op = ast.Or() if isinstance(node.op, ast.And) else ast.And()
-            return _done(tree)
-        return None
-
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        for parent in ast.walk(tree):
-            for field, value in ast.iter_fields(parent):
-                if isinstance(value, ast.UnaryOp) and value.lineno == lineno and value.col_offset == col and isinstance(value.op, ast.Not):
-                    setattr(parent, field, value.operand)
-                    return _done(tree)
-                if isinstance(value, list):
-                    for j, item in enumerate(value):
-                        if isinstance(item, ast.UnaryOp) and item.lineno == lineno and item.col_offset == col and isinstance(item.op, ast.Not):
-                            value[j] = item.operand
-                            return _done(tree)
-        return None
-
-    if isinstance(node, ast.BinOp):
-        n = _find_node(tree, ast.BinOp, lineno, col)
-        swap = ARITH_SWAPS.get(type(node.op))
-        if n and swap:
-            n.op = swap[0]()
-            return _done(tree)
-        return None
+    if isinstance(node, (ast.BoolOp, ast.BinOp)):
+        old = node.op
+        node.op = site.arg()
+        return lambda: setattr(node, "op", old)
 
     if isinstance(node, ast.Constant):
-        n = _find_node(tree, ast.Constant, lineno, col)
-        if n:
-            if isinstance(node.value, bool):
-                n.value = not node.value
-            elif isinstance(node.value, int):
-                n.value = node.value + 1
-            return _done(tree)
-        return None
+        old = node.value
+        node.value = site.arg
+        return lambda: setattr(node, "value", old)
 
-    if isinstance(node, ast.Return):
-        n = _find_node(tree, ast.Return, lineno, col)
-        if n:
-            n.value = ast.Constant(value=None)
-            return _done(tree)
-        return None
+    if isinstance(node, (ast.Return, ast.Assign)):
+        old = node.value
+        node.value = ast.copy_location(ast.Constant(value=None), old)
+        return lambda: setattr(node, "value", old)
 
-    if isinstance(node, (ast.Break, ast.Continue)):
-        replacement_cls = ast.Continue if isinstance(node, ast.Break) else ast.Break
-        _, body, j = _find_in_body(tree, type(node), lineno, col)
-        if body is not None:
-            body[j] = replacement_cls()
-            return _done(tree)
-        return None
+    if isinstance(node, ast.UnaryOp):
+        return _replace(node, node.operand)
 
-    if isinstance(node, ast.Assign):
-        n = _find_node(tree, ast.Assign, lineno, col)
-        if n:
-            n.value = ast.Constant(value=None)
-            return _done(tree)
-        return None
+    if isinstance(node, ast.Break):
+        return _replace(node, ast.copy_location(ast.Continue(), node))
 
-    return None
+    if isinstance(node, ast.Continue):
+        return _replace(node, ast.copy_location(ast.Break(), node))
+
+    raise TypeError(f"unsupported mutation site: {type(node).__name__}")
+
+
+def _replace(node: ast.AST, new: ast.AST):
+    parent, field, i = node._hb_slot
+    if i is None:
+        setattr(parent, field, new)
+        return lambda: setattr(parent, field, node)
+    body = getattr(parent, field)
+    body[i] = new
+    return lambda: body.__setitem__(i, node)

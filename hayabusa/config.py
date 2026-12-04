@@ -12,6 +12,7 @@ class Config:
     exclude: list[str] = field(default_factory=list)
     workers: int = 0
     timeout_factor: float = 3.0
+    min_timeout: float = 5.0
     project_root: Path = field(default_factory=Path.cwd)
 
 
@@ -35,11 +36,31 @@ def load_config(project_root: Path | None = None) -> Config:
         exclude=section.get("exclude", []),
         workers=section.get("workers", 0),
         timeout_factor=section.get("timeout_factor", 3.0),
+        min_timeout=section.get("min_timeout", 5.0),
         project_root=root,
     )
 
 
 def resolve_workers(workers: int) -> int:
-    if workers <= 0:
-        return max(1, os.cpu_count() or 1)
-    return workers
+    if workers > 0:
+        return workers
+    # The CPUs this process may actually use, not the ones the machine has.
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    quota = _cgroup_cpu_quota()
+    if quota:
+        cpus = min(cpus, quota)
+    return max(1, cpus)
+
+
+def _cgroup_cpu_quota() -> int | None:
+    """CPU limit of the container we run in (docker --cpus, Kubernetes limits), if any."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota == "max":
+            return None
+        return max(1, round(int(quota) / int(period)))
+    except (OSError, ValueError):
+        return None

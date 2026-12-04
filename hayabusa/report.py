@@ -1,4 +1,4 @@
-import sys
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -78,6 +78,57 @@ def print_file_summary(results: list[MutantResult], root: Path | None = None) ->
 
         status_str = " ".join(status_parts)
         print(f"  {score:5.1f}%  {_short(file, root)}  ({status_str})")
+
+
+MAX_ANNOTATIONS = 50
+
+
+def report_to_github(results: list[MutantResult], elapsed: float, root: Path) -> None:
+    """On GitHub Actions: annotate surviving mutants on their lines and add a job summary."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+
+    # Annotations want paths relative to the repository, which may be above the project root.
+    workspace = Path(os.environ.get("GITHUB_WORKSPACE") or root).resolve()
+    survived = sorted(
+        (r for r in results if r.status == "survived"),
+        key=lambda r: (r.mutant.file, r.mutant.lineno),
+    )
+    for r in survived[:MAX_ANNOTATIONS]:
+        message = f"{r.mutant.original} -> {r.mutant.replacement} [{r.mutant.op}]"
+        print(
+            f"::warning file={_escape(_short(r.mutant.file, workspace), prop=True)},"
+            f"line={r.mutant.lineno},title=Surviving mutant::{_escape(message)}"
+        )
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    counts = Counter(r.status for r in results)
+    testable = len(results) - counts.get("skipped_no_tests", 0)
+    score = counts.get("killed", 0) / testable * 100 if testable else 0.0
+    lines = [
+        "## Mutation testing",
+        "",
+        "| Score | Mutants | Killed | Survived | Timeout | Errors | Skipped (no test) | Time |",
+        "|---|---|---|---|---|---|---|---|",
+        f"| {score:.1f}% | {len(results)} | {counts.get('killed', 0)} | {counts.get('survived', 0)} "
+        f"| {counts.get('timeout', 0)} | {counts.get('error', 0)} | {counts.get('skipped_no_tests', 0)} | {elapsed:.1f}s |",
+    ]
+    if survived:
+        lines += ["", f"### Surviving mutants ({len(survived)})", "", "| Location | Mutation |", "|---|---|"]
+        for r in survived:
+            mutation = f"{r.mutant.original} -> {r.mutant.replacement}".replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| `{_short(r.mutant.file, root)}:{r.mutant.lineno}` | `{mutation}` |")
+    with open(summary_path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _escape(text: str, prop: bool = False) -> str:
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if prop:
+        text = text.replace(":", "%3A").replace(",", "%2C")
+    return text
 
 
 def exit_code(results: list[MutantResult]) -> int:

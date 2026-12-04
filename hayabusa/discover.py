@@ -39,7 +39,8 @@ def filter_by_git_diff(
     targets: list[tuple[Path, str]], since: str, project_root: Path
 ) -> list[tuple[Path, str]]:
     result = subprocess.run(
-        ["git", "diff", "--name-only", since, "--", "*.py"],
+        # --relative: paths relative to project_root, also when it is a subdirectory of the repo
+        ["git", "diff", "--name-only", "--relative", since, "--", "*.py"],
         capture_output=True,
         text=True,
         cwd=project_root,

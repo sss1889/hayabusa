@@ -3,13 +3,13 @@ import sys
 import time
 from pathlib import Path
 
-from .cache import cache_key, load_cache, save_cache, update_cache
+from .cache import KeyMaker, load_cache, save_cache, update_cache
 from .config import load_config
 from .discover import discover_targets, filter_by_git_diff
 from .mapping import build_import_graph, print_mapping, resolve_tests_for_module
 from .mutate import generate_mutants
-from .report import exit_code, print_file_summary, print_summary, print_survived
-from .runner import MutantResult, run_all, run_baseline
+from .report import exit_code, print_file_summary, print_summary, print_survived, report_to_github
+from .runner import MutantResult, run_all
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,12 +24,16 @@ def main(argv: list[str] | None = None) -> int:
 
     run_p = sub.add_parser("run", help="Run mutation testing")
     run_p.add_argument("--since", help="Only files changed since git ref")
-    run_p.add_argument("--no-baseline", action="store_true", help="Skip baseline test run")
+    run_p.add_argument("--no-baseline", action="store_true", help="No effect: the baseline is one parallel pass and is always run")
     run_p.add_argument("--file", type=str, help="Filter target files by path substring")
     run_p.add_argument("--workers", type=int, default=None, help="Override worker count")
     run_p.add_argument("--no-cache", action="store_true", help="Disable result caching")
 
     args = parser.parse_args(argv)
+
+    # Progress goes to stderr; keep stdout in step with it when both end up in one log.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
 
     if not args.command:
         parser.print_help()
@@ -113,71 +117,49 @@ def _cmd_run(config, args) -> int:
     print(f"Building import graph from {test_dir}...")
     graph = build_import_graph(test_dir, config.package)
 
-    relevant_tests: set[str] = set()
-    for file, module in targets:
-        for t in resolve_tests_for_module(module, graph):
-            relevant_tests.add(str(t))
-
-    if not relevant_tests:
+    tests_by_file = {file: resolve_tests_for_module(module, graph) for file, module in targets}
+    if not any(tests_by_file.values()):
         print("No test files map to any target. All mutants skipped.")
         return 0
 
-    baseline_durations = None
-    excluded_tests: set[str] = set()
-    if not args.no_baseline:
-        print(f"Running baseline ({len(relevant_tests)} test files)...")
-        _, baseline_durations, excluded_tests = run_baseline(relevant_tests, config)
-        if excluded_tests:
-            for mod in list(graph.keys()):
-                graph[mod] = [t for t in graph[mod] if str(t) not in excluded_tests]
-
     use_cache = not args.no_cache
     cache = load_cache(config.project_root) if use_cache else {}
+    keys = KeyMaker()
 
+    results: list[MutantResult | None] = [None] * len(all_mutants)
     to_run: list[int] = []
-    results: list[MutantResult] = []
-    cache_hits = 0
-
     for i, mutant in enumerate(all_mutants):
-        if use_cache:
-            tests = resolve_tests_for_module(mutant.module, graph)
-            if tests:
-                key = cache_key(mutant, tests)
-                cached = cache.get(key)
-                if cached:
-                    results.append(MutantResult(mutant=mutant, status=cached.status, duration=cached.duration))
-                    cache_hits += 1
-                    continue
-        to_run.append(i)
+        tests = tests_by_file[mutant.file]
+        cached = cache.get(keys.key(mutant, tests)) if use_cache and tests else None
+        if cached:
+            results[i] = MutantResult(mutant=mutant, status=cached.status, duration=cached.duration)
+        else:
+            to_run.append(i)
 
+    cache_hits = len(all_mutants) - len(to_run)
     if cache_hits:
         print(f"Cache: {cache_hits} hits, {len(to_run)} to run")
 
+    elapsed = 0.0
     if to_run:
-        run_mutants = [all_mutants[i] for i in to_run]
-        print(f"Running {len(run_mutants)} mutants...")
+        print(f"Running {len(to_run)} mutants...")
         start = time.monotonic()
-        run_results = run_all(run_mutants, graph, config, baseline_durations)
-
+        run_results = run_all([all_mutants[i] for i in to_run], tests_by_file, config)
         elapsed = time.monotonic() - start
 
-        for r in run_results:
-            results.append(r)
-            if use_cache and r.status != "skipped_no_tests":
-                tests = resolve_tests_for_module(r.mutant.module, graph)
-                if tests:
-                    key = cache_key(r.mutant, tests)
-                    update_cache(cache, key, r.status, r.duration)
+        for i, r in zip(to_run, run_results):
+            results[i] = r
+            if use_cache and r.status not in ("skipped_no_tests", "error"):
+                update_cache(cache, keys.key(r.mutant, tests_by_file[r.mutant.file]), r.status, r.duration)
+        if use_cache:
+            save_cache(config.project_root, cache)
     else:
-        elapsed = 0.0
         print("All results from cache.")
-
-    if use_cache:
-        save_cache(config.project_root, cache)
 
     print_summary(results, elapsed, config.project_root)
     print_file_summary(results, config.project_root)
     print_survived(results, config.project_root)
+    report_to_github(results, elapsed, config.project_root)
 
     return exit_code(results)
 

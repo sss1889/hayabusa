@@ -6,12 +6,15 @@ Hayabusa generates mutations in your source code and runs your test suite agains
 
 ## Features
 
-- **Static import-based test mapping** — No runtime profiling needed. Analyzes `from app.* import ...` statements to determine which tests cover which source files. Runs only relevant tests per mutation.
+- **One pytest startup, not one per mutant** — Tests are imported and collected once. Every mutant runs in a `fork()` of that process, so interpreter startup, imports and collection are paid a single time.
+- **In-memory mutation** — A mutated function is compiled and swapped into the running process. Source files on disk are never modified, and no stale bytecode can be picked up.
+- **Per-test coverage selection** — A baseline pass records which lines of the mutable functions each test executes (which functions, on Python 3.11). A mutant only runs the tests that reach the mutated line; a mutant no test reaches is reported as survived without running anything.
+- **Static import-based test mapping** — Analyzes `from app.* import ...` statements to determine which test files belong to which source files.
 - **Git diff scoping** — `--since develop` runs mutations only on files changed since a git ref. Ideal for PR workflows.
 - **Result caching** — Caches results keyed by source + test content hashes. Unchanged code skips re-execution.
 - **Layer filtering** — Target specific directories via glob patterns. Skip infrastructure, presentation, or any layer you don't want to mutate.
-- **Baseline validation** — Automatically detects and excludes failing tests before mutation runs. No false kills from broken tests.
-- **Parallel execution** — Runs mutations across files in parallel using `ProcessPoolExecutor`.
+- **Baseline validation** — Tests that fail without any mutation are excluded individually. No false kills from broken tests.
+- **Parallel execution** — Mutants run in parallel across all cores, including many mutants of a single file.
 
 ## Mutation Patterns (9 types)
 
@@ -39,7 +42,8 @@ tests = "tests"                 # Test directory
 package = "src"                 # Package name for import analysis
 exclude = ["**/interfaces/**"]  # Patterns to exclude
 workers = 0                     # 0 = use all CPU cores
-timeout_factor = 3.0            # Timeout = baseline_duration * factor
+timeout_factor = 3.0            # Timeout = baseline duration of the tests a mutant runs * factor
+min_timeout = 5.0               # ...but never less than this many seconds
 ```
 
 ## Usage
@@ -60,15 +64,38 @@ hayabusa --root /path/to/project run --since develop
 # Filter to specific files
 hayabusa --root /path/to/project run --file product_analysis
 
-# Skip baseline check
-hayabusa --root /path/to/project run --no-baseline
-
 # Disable caching
 hayabusa --root /path/to/project run --no-cache
 
 # Override worker count
 hayabusa --root /path/to/project run --workers 4
 ```
+
+## GitHub Actions
+
+hayabusa has to be installed into the same environment as your project and its tests.
+
+```yaml
+jobs:
+  mutation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # --since needs the history of the base branch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e . pytest git+https://github.com/sss1889/hayabusa.git
+      - name: Mutation testing (files changed in this PR)
+        run: hayabusa run --since origin/${{ github.base_ref || 'main' }}
+```
+
+- Use `--root path/to/project` (or `working-directory:`) when the project is not at the repository root.
+- The step fails (exit code 1) when a mutant survives. Add `continue-on-error: true` to report without blocking.
+- On Actions, surviving mutants are annotated on their lines in the PR diff (the first 50) and a results table is added to the job summary.
+- To reuse results between runs, cache `.hayabusa/` with `actions/cache`.
+- Workers default to the CPUs available to the job, including container CPU limits.
 
 ## Output
 
@@ -93,10 +120,27 @@ Survived mutants are listed with file, line number, and the mutation applied —
 
 1. **Discover** — Glob source files from `paths`, exclude patterns
 2. **Map** — Parse test files' imports to build a reverse index: source module → test files
-3. **Baseline** — Run each relevant test file once; exclude any that fail (e.g., DB-dependent tests run locally)
-4. **Mutate** — Generate mutations using `ast` module (one at a time per source file)
-5. **Run** — Write mutated source → run relevant tests with `pytest -x` → restore original
+3. **Collect** — Start pytest once inside the project's interpreter and collect all mapped tests
+4. **Baseline** — Run every test once (in parallel forks), recording pass/fail, duration and the lines it executes. Failing tests are excluded.
+5. **Mutate and run** — For each mutant, fork the collected process, swap the mutated code object into the live function and run only the tests that execute the mutated line, stopping at the first failure
 6. **Cache** — Store results keyed by `sha256(source + mutation + test contents)`
+
+### Mutations outside function bodies
+
+A mutation of a module-level statement, class attribute, decorator or default argument (or of a function that already ran while the project was being imported) only takes effect when the module is imported again. Those mutants get a pytest session of their own, forked from an already started pytest:
+
+1. **reimport** — fork of a process with the whole project imported; only the mutated module and the modules that import it are imported again. Kills are final; survivors are re-checked in the next mode, because something may have kept a reference to the old module.
+2. **preloaded** — fork of a process with only third-party modules imported.
+3. **clean** — fork of a process that has imported nothing but pytest.
+
+Each mode first runs the tests unmutated and hands its mutants to the next mode if they do not pass, so a mode is only trusted where it behaves like a normal test run.
+
+### Things to know
+
+- Needs `os.fork()`: Linux, macOS or WSL.
+- Tests run in forked processes with `-s` (no output capturing) and without the pytest cache; `pytest-xdist` and `pytest-cov` are switched off for the run.
+- Test selection assumes a test's outcome only depends on the code it executes. Code that reads a function's source or bytecode instead of calling it (JIT compilers, for example) is not tracked.
+- Set `HAYABUSA_DEBUG=1` to see pytest's output and per-phase timings.
 
 ## Requirements
 

@@ -1,14 +1,23 @@
+import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config, resolve_workers
-from .mapping import resolve_tests_for_module
 from .mutate import Mutant
+
+# The engine has to run in a fresh interpreter started in the project root, the way
+# `python -m pytest` would. Appending (not prepending) keeps the project's own
+# packages ahead of anything that sits next to hayabusa.
+_BOOT = (
+    "import sys; sys.path.append({parent!r}); "
+    "from hayabusa.engine import main; main()"
+)
 
 
 @dataclass
@@ -20,144 +29,110 @@ class MutantResult:
 
 def run_all(
     mutants: list[Mutant],
-    test_graph: dict[str, list[Path]],
+    tests_by_file: dict[Path, list[Path]],
     config: Config,
-    baseline_durations: dict[str, float] | None = None,
 ) -> list[MutantResult]:
-    by_file: dict[Path, list[Mutant]] = defaultdict(list)
-    for m in mutants:
-        by_file[m.file].append(m)
+    if not hasattr(os, "fork"):
+        raise SystemExit("hayabusa needs os.fork(), which this platform does not have (use Linux, macOS or WSL).")
 
-    results: list[MutantResult] = []
-    work_items: list[tuple[Path, list[Mutant], list[str]]] = []
+    results: dict[int, MutantResult] = {}
+    targets: list[dict] = []
+    target_index: dict[Path, int] = {}
+    job_mutants: list[tuple[int, int]] = []
+    sent: list[int] = []
 
-    for file, file_mutants in by_file.items():
-        module = file_mutants[0].module
-        tests = resolve_tests_for_module(module, test_graph)
+    for i, m in enumerate(mutants):
+        tests = tests_by_file.get(m.file)
         if not tests:
-            results.extend(
-                MutantResult(m, "skipped_no_tests") for m in file_mutants
-            )
+            results[i] = MutantResult(m, "skipped_no_tests")
             continue
-        test_strs = [str(t) for t in tests]
-        work_items.append((file, file_mutants, test_strs))
+        t = target_index.get(m.file)
+        if t is None:
+            t = target_index[m.file] = len(targets)
+            targets.append({"file": str(m.file), "tests": [str(p) for p in tests]})
+        job_mutants.append((t, m.index))
+        sent.append(i)
 
-    total = sum(len(ms) for _, ms, _ in work_items)
-    done = 0
-    workers = resolve_workers(config.workers)
+    if sent:
+        tmp = Path(tempfile.mkdtemp(prefix="hayabusa-"))
+        try:
+            _run_engine(mutants, sent, results, targets, job_mutants, config, tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(
-                _process_file,
-                file,
-                file_mutants,
-                test_strs,
-                config.project_root,
-                config.timeout_factor,
-                baseline_durations,
-            ): file
-            for file, file_mutants, test_strs in work_items
-        }
-
-        for future in as_completed(futures):
-            file_results = future.result()
-            results.extend(file_results)
-            done += len(file_results)
-            _print_progress(done, total)
-
-    print(file=sys.stderr)
-    return results
+    for i in sent:
+        results.setdefault(i, MutantResult(mutants[i], "error"))
+    return [results[i] for i in range(len(mutants))]
 
 
-def run_baseline(
-    test_files: set[str], config: Config
-) -> tuple[bool, dict[str, float], set[str]]:
-    durations: dict[str, float] = {}
-    failed: set[str] = set()
+def _run_engine(mutants, sent, results, targets, job_mutants, config: Config, tmp: Path) -> None:
+    job_file = tmp / "job.json"
+    job_file.write_text(json.dumps({
+        "root": str(config.project_root),
+        "tmp": str(tmp),
+        "workers": resolve_workers(config.workers),
+        "timeout_factor": config.timeout_factor,
+        "min_timeout": config.min_timeout,
+        "targets": targets,
+        "mutants": job_mutants,
+    }))
 
-    for test_file in sorted(test_files):
-        start = time.monotonic()
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-x", "-q", "--tb=no", "--no-header", test_file],
-            capture_output=True,
-            text=True,
-            cwd=config.project_root,
-        )
-        elapsed = time.monotonic() - start
+    debug = bool(os.environ.get("HAYABUSA_DEBUG"))
+    read_fd, write_fd = os.pipe()
+    env = dict(os.environ)
+    # macOS aborts forked children that touch Objective-C runtime state otherwise.
+    env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            _BOOT.format(parent=str(Path(__file__).resolve().parent.parent)),
+            str(job_file), str(write_fd),
+        ],
+        cwd=config.project_root,
+        env=env,
+        pass_fds=(write_fd,),
+        stdin=subprocess.DEVNULL,
+        stdout=None if debug else subprocess.DEVNULL,
+    )
+    os.close(write_fd)
 
-        if result.returncode != 0:
-            failed.add(test_file)
-        else:
-            durations[test_file] = elapsed
+    total = len(sent)
+    done: set[int] = set()
+    last_print = 0.0
+    live = sys.stderr.isatty()
+    next_step = 10  # without a terminal (CI logs): one line per 10%
+    finished = False
+    with os.fdopen(read_fd) as events:
+        for line in events:
+            event = json.loads(line)
+            kind = event["ev"]
+            if kind == "r":
+                i = sent[event["i"]]
+                results[i] = MutantResult(mutants[i], event["s"], event["d"])
+                done.add(i)
+                now = time.monotonic()
+                if live:
+                    if now - last_print > 0.05 or len(done) == total:
+                        last_print = now
+                        print(f"\r  [{len(done)}/{total}] {len(done) * 100 // total}% ", end="", flush=True, file=sys.stderr)
+                elif len(done) * 100 // total >= next_step:
+                    pct = len(done) * 100 // total
+                    next_step = pct - pct % 10 + 10
+                    print(f"  [{len(done)}/{total}] {pct}%", flush=True, file=sys.stderr)
+            elif kind == "baseline":
+                suffix = f", {event['failed']} failed (excluded from run)" if event["failed"] else ""
+                print(f"  Baseline: {event['passed']} tests passed{suffix}", file=sys.stderr)
+            elif kind == "log":
+                print(f"\n  {event['msg']}", file=sys.stderr)
+            elif kind == "fatal":
+                print(f"  error: {event['msg']}", file=sys.stderr)
+            elif kind == "done":
+                finished = True
+                break
 
-    passed_count = len(test_files) - len(failed)
-    if failed:
-        print(f"  Baseline: {passed_count} passed, {len(failed)} failed (excluded from run)", file=sys.stderr)
-    else:
-        print(f"  Baseline: {passed_count} passed", file=sys.stderr)
+    code = proc.wait()
+    if live:
+        print(file=sys.stderr)
+    if not finished and code != 0:
+        print(f"  error: mutation engine exited with code {code}", file=sys.stderr)
 
-    all_passed = len(failed) == 0
-    return all_passed, durations, failed
-
-
-def _process_file(
-    file: Path,
-    mutants: list[Mutant],
-    test_files: list[str],
-    project_root: Path,
-    timeout_factor: float,
-    baseline_durations: dict[str, float] | None,
-) -> list[MutantResult]:
-    original = file.read_text()
-    results: list[MutantResult] = []
-
-    max_baseline = 0.0
-    if baseline_durations:
-        for tf in test_files:
-            max_baseline = max(max_baseline, baseline_durations.get(tf, 10.0))
-    timeout = max(max_baseline * timeout_factor, 30.0)
-
-    try:
-        for mutant in mutants:
-            file.write_text(mutant.mutated_code)
-            status, duration = _run_pytest(test_files, project_root, timeout)
-            results.append(MutantResult(mutant=mutant, status=status, duration=duration))
-    finally:
-        file.write_text(original)
-
-    return results
-
-
-def _run_pytest(
-    test_files: list[str], project_root: Path, timeout: float
-) -> tuple[str, float]:
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            [
-                sys.executable, "-m", "pytest",
-                "-x", "-q", "--tb=no", "--no-header",
-                "-p", "no:cacheprovider",
-                *test_files,
-            ],
-            capture_output=True,
-            text=True,
-            cwd=project_root,
-            timeout=timeout,
-        )
-        elapsed = time.monotonic() - start
-        status = "killed" if proc.returncode != 0 else "survived"
-    except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - start
-        status = "timeout"
-    except Exception:
-        elapsed = time.monotonic() - start
-        status = "error"
-
-    return status, elapsed
-
-
-def _print_progress(done: int, total: int) -> None:
-    pct = done * 100 // total if total else 100
-    print(f"\r  [{done}/{total}] {pct}% ", end="", flush=True, file=sys.stderr)
