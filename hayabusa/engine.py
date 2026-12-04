@@ -376,12 +376,22 @@ class Tracer:
             sys.setprofile(None)
             threading.setprofile(None)
 
-    def watch(self, codes) -> None:
+    def resume(self) -> None:
+        if self.tool is not None:
+            self.mon.set_events(self.tool, self.mon.events.PY_START)
+        else:
+            sys.setprofile(self._profile)
+            threading.setprofile(self._profile)
+
+    def watch(self, codes, everything: bool = False) -> None:
+        """Watch `codes` line by line; with `everything`, also note every other code object that starts."""
         if self.tool is not None:
             events = self.mon.events
             wanted = events.PY_START | events.PY_RESUME | events.LINE
             for code in codes:
                 self.mon.set_local_events(self.tool, code, wanted)
+            if everything:
+                self.mon.set_events(self.tool, events.PY_START)
         else:
             sys.setprofile(self._profile)
             threading.setprofile(self._profile)
@@ -425,6 +435,7 @@ class OuterFn:
         self.live: list[types.FunctionType] = []
         self.ran_at_import = False
         self.lines: set[int] = set()  # lines that have bytecode
+        self.late = False  # its module was first imported by a test, so only function-level coverage is known
 
 
 class FastPhase:
@@ -490,6 +501,7 @@ class FastPhase:
         self.fns: list[OuterFn] = []
         self.code_owner: dict[int, int] = {}
         self.codes: list[types.CodeType] = []
+        self.imported_files: set[str] = set()  # target files some module has been loaded from
         site_fns = [self._site_functions(t) for t in engine.targets]
         self._find_live_functions()
         for code_id in import_hits:
@@ -539,7 +551,9 @@ class FastPhase:
             for index, site_idx in mutants:
                 fn = fn_of_site.get(site_idx)
                 if fn is None or not fn.live:
-                    if engine.reimport:
+                    if os.path.realpath(target.file) not in self.imported_files:
+                        engine.result(index, "skipped_no_tests")  # no test ever imports this file
+                    elif engine.reimport:
                         slow.append((index, target_idx, site_idx, f"t{target_idx}"))
                     else:
                         engine.result(index, "error")  # cannot be patched in place, and may not be re-imported
@@ -553,7 +567,7 @@ class FastPhase:
                     # (A function that ran at import time may matter through what it left
                     # behind, whichever of its lines a test reaches.)
                     lines = [line for line in range(span[1], span[2] + 1) if line in fn.lines]
-                    if lines and self.tracer.sees_lines and not fn.ran_at_import:
+                    if lines and self.tracer.sees_lines and not fn.ran_at_import and not fn.late:
                         reached = set().union(*(line_covering.get((fn.gid, line), ()) for line in lines))
                     else:
                         reached = covering.get(fn.gid, ())
@@ -703,6 +717,7 @@ class FastPhase:
                 if real in wanted:
                     real_of[name] = real
 
+        self.imported_files.update(real_of.values())
         live: dict[tuple, list] = defaultdict(list)
         if real_of:
             for obj in gc.get_objects():
@@ -713,7 +728,7 @@ class FastPhase:
                         live[(real, code.co_name, code.co_firstlineno)].append(obj)
 
         for fn in self.fns:
-            if fn.orig is None:
+            if fn.orig is None or fn.live:
                 continue
             found = live.get((fn.file, fn.orig.co_name, fn.orig.co_firstlineno), [])
             # Anything that does not run exactly what the source says (instrumented,
@@ -740,6 +755,16 @@ class FastPhase:
         buckets = [b for b in buckets if b]
 
         lazy_imports: dict[str, None] = {}  # insertion-ordered set
+        lazy_project: dict[str, None] = {}
+        # Functions of modules that nothing has imported yet. If a test imports one, its
+        # code objects are unknown here, so the test reports them by file, name and line.
+        late_fn: dict[tuple, OuterFn] = {}
+        for fn in self.fns:
+            if fn.orig is not None and not fn.live:
+                for code in _walk_code(fn.orig):
+                    late_fn[(fn.file, code.co_name, code.co_firstlineno)] = fn
+        self.late_files = {key[0] for key in late_fn}
+        late_cov: dict[OuterFn, set[int]] = {}
         attempt = 0
         while buckets:
             attempt += 1
@@ -760,8 +785,15 @@ class FastPhase:
                         if isinstance(record, dict):
                             for name in record["imported"]:
                                 lazy_imports.setdefault(name)
+                            for name in record["imported_project"]:
+                                lazy_project.setdefault(name)
+                            self.imported_files.update(record["files"])
                             continue
-                        i, passed, seconds, cov = record
+                        i, passed, seconds, cov, late = record
+                        for key in late:
+                            fn = late_fn.get(tuple(key))
+                            if fn is not None:
+                                late_cov.setdefault(fn, set()).add(i)
                         ok[i], duration[i] = passed, seconds
                         for gid, lines in cov:
                             covering[gid].add(i)
@@ -778,15 +810,42 @@ class FastPhase:
         # Whatever the tests imported on first use (plugins and libraries that load
         # lazily) would be imported again in every mutant's fork. Load it here, once.
         _import_all(list(lazy_imports))
+
+        # Same for the project's own modules that only tests import, but watched: their
+        # functions can be patched in place from now on, unless importing already ran them.
+        if late_cov:
+            self.tracer.resume()
+            _import_all(list(lazy_project))
+            ran = self.tracer.take()[0]
+            self.tracer.pause()
+            self._find_live_functions()
+            for code_id in ran:
+                gid = self.code_owner.get(code_id)
+                if gid is not None:
+                    self.fns[gid].ran_at_import = True
+            for fn, tests in late_cov.items():
+                if fn.live:
+                    fn.late = True
+                    covering[fn.gid].update(tests)
         return ok, duration, covering, line_covering
 
     def _baseline_job(self, indexes: list[int], out: Path):
         def job(scratch: str) -> int:
             self._private_tmp(scratch)
-            self.tracer.watch(self.codes)
+            self.tracer.watch(self.codes, everything=bool(self.late_files))
             owner = self.code_owner
             loaded = set(sys.modules)
             root = self.engine.root
+            late_files = self.late_files
+            real_of: dict[str, str | None] = {}
+
+            def late_key(code):
+                name = code.co_filename
+                real = real_of.get(name, "")
+                if real == "":
+                    real = os.path.realpath(name)
+                    real = real_of[name] = real if real in late_files else None
+                return [real, code.co_name, code.co_firstlineno] if real else None
             with open(out, "w") as f:
                 def each(k: int, passed: bool, seconds: float) -> None:
                     started, lines, resumed = self.tracer.take()
@@ -799,14 +858,22 @@ class FastPhase:
                         if hit is not None:
                             hit.add(line)
                     record = [[gid, None if hit is None else sorted(hit)] for gid, hit in cov.items()]
-                    f.write(json.dumps([indexes[k], passed, seconds, record]) + "\n")
+                    late = []
+                    if late_files:
+                        late = [key for key in (late_key(code) for c, code in started.items() if c not in owner) if key]
+                    f.write(json.dumps([indexes[k], passed, seconds, record, late]) + "\n")
                     f.flush()
                 self.run_items([self.items[i] for i in indexes], each)
-                imported = [
-                    name for name, module in list(sys.modules.items())
-                    if name not in loaded and module is not None and not _is_project_module(module, root)
-                ]
-                f.write(json.dumps({"imported": imported}) + "\n")
+                imported, imported_project, files = [], [], []
+                for name, module in list(sys.modules.items()):
+                    if name not in loaded and module is not None:
+                        if _is_project_module(module, root):
+                            imported_project.append(name)
+                            if isinstance(getattr(module, "__file__", None), str):
+                                files.append(os.path.realpath(module.__file__))
+                        else:
+                            imported.append(name)
+                f.write(json.dumps({"imported": imported, "imported_project": imported_project, "files": files}) + "\n")
             return 0
 
         return job

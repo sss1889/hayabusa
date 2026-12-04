@@ -87,6 +87,8 @@ def run(root):
     imported_by = {f: resolve_tests_for_module(m, graph) for f, m in targets}
     tests_by_file = {f: test_files for f, _ in targets} if config.test_selection == "coverage" else imported_by
     mutants = [mu for f, m in targets for mu in generate_mutants(f, f.read_text(), m)]
+    if not config.module_level:
+        mutants = [mu for mu in mutants if mu.in_function]
     results = run_all(mutants, tests_by_file, imported_by, config)
     assert [r.mutant for r in results] == mutants
     return {(r.mutant.lineno, r.mutant.op): r.status for r in results}
@@ -186,3 +188,19 @@ def test_coverage_selection_finds_tests_that_do_not_import_the_target(project):
     assert by_coverage[(6, "cmp_gt_gteq")] == "survived"
     assert by_coverage[(2, "const_int_incr")] == "killed"  # module level: test_api.py ran clamp()
     assert by_coverage[(12, "return_none")] == "survived"  # unused()
+
+
+def test_module_first_imported_inside_a_test(project):
+    (project / "tests" / "test_calc.py").write_text(
+        "def test_clamp():\n    from pkg.calc import clamp\n\n    assert clamp(5) == 5\n    assert clamp(50) == 10\n"
+    )
+    config = (project / "pyproject.toml").read_text()
+    (project / "pyproject.toml").write_text(config + 'test_selection = "coverage"\nmodule_level = false\nreimport = false\n')
+
+    status = run(project)
+
+    assert status[(6, "cmp_gt_lt")] == "killed"
+    assert status[(6, "cmp_gt_gteq")] == "survived"
+    assert status[(7, "return_none")] == "killed"
+    assert status[(12, "return_none")] == "survived"  # unused(): no test runs it
+    assert "error" not in status.values()
